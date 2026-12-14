@@ -135,6 +135,29 @@ std::string make_unique_obs_source_name(const std::string &base)
 	return base + " (New)";
 }
 
+void set_source_monitoring_compat(obs_source_t *src, bool enabled)
+{
+	if (!src)
+		return;
+#if LIBOBS_API_MAJOR_VER >= 33
+	obs_source_set_monitoring_enabled(src, enabled);
+#else
+	obs_source_set_monitoring_type(
+		src, enabled ? OBS_MONITORING_TYPE_MONITOR_AND_OUTPUT : OBS_MONITORING_TYPE_NONE);
+#endif
+}
+
+bool get_source_monitoring_compat(const obs_source_t *src)
+{
+	if (!src)
+		return false;
+#if LIBOBS_API_MAJOR_VER >= 33
+	return obs_source_get_monitoring_enabled(src);
+#else
+	return obs_source_get_monitoring_type(src) != OBS_MONITORING_TYPE_NONE;
+#endif
+}
+
 } // namespace
 
 ReactManager::ReactManager(QObject *parent) : QObject(parent) {}
@@ -1004,7 +1027,7 @@ std::string ReactManager::create_source_in_current_scene(const std::string &requ
 
 	ReactSettings s = settings();
 	if (s.auto_monitor_audio) {
-		obs_source_set_monitoring_enabled(new_src, true);
+		set_source_monitoring_compat(new_src, true);
 	}
 
 	obs_sceneitem_t *item = obs_scene_add(scene, new_src);
@@ -1211,7 +1234,7 @@ void ReactManager::set_monitoring_enabled(bool enabled)
 	obs_source_t *src = obs_get_source_by_name(tgt.c_str());
 	if (!src)
 		return;
-	obs_source_set_monitoring_enabled(src, enabled);
+	set_source_monitoring_compat(src, enabled);
 	obs_source_release(src);
 }
 
@@ -1242,7 +1265,7 @@ PlaybackSnapshot ReactManager::playback_snapshot_for_source(const std::string &t
 		snap.speed = src.speed();
 		snap.loop = src.looping();
 		if (src.obs_source())
-			snap.monitoring_enabled = obs_source_get_monitoring_enabled(src.obs_source());
+			snap.monitoring_enabled = get_source_monitoring_compat(src.obs_source());
 	});
 
 	if (snap.active_item_id != 0) {
