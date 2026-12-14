@@ -1,0 +1,354 @@
+name: Build & Release
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  OBS_VERSION: "33.0.3"
+  OBS_DEPS_TAG: "2026-10-23"
+
+jobs:
+  build-windows:
+    name: Windows (x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release version label
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $v = $env:GITHUB_REF_NAME
+          } else {
+            $v = "v0.1.0-alpha"
+          }
+          "label=$v" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Fetch OBS 33 runtime & build dependencies
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path ".deps/downloads", ".deps/obs-runtime" | Out-Null
+          $obsZip = ".deps/downloads/OBS-Studio-$env:OBS_VERSION-Windows-x64.zip"
+          curl.exe -fSL --retry 3 -o $obsZip "https://github.com/obsproject/obs-studio/releases/download/$env:OBS_VERSION/OBS-Studio-$env:OBS_VERSION-Windows-x64.zip"
+          tar.exe -xf $obsZip -C ".deps/obs-runtime"
+          powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\setup-deps.ps1 -ObsInstallDir (Resolve-Path ".deps/obs-runtime").Path
+
+      - name: Configure & Build (Release)
+        shell: pwsh
+        run: |
+          cmake -B build -G "Visual Studio 17 2022" -A x64
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify DLL exports & cookie validator
+        shell: pwsh
+        run: |
+          $obsBin = (Resolve-Path ".deps/obs-runtime/bin/64bit").Path
+          $env:PATH = "$obsBin;$env:PATH"
+          .\build\Release\test-pipeline.exe --check-cookie-helper
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Type -TypeDefinition 'using System; using System.Runtime.InteropServices; public class NameCheck { [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern IntPtr LoadLibraryExW(string lpFileName, IntPtr hFile, uint dwFlags); [DllImport("kernel32.dll", SetLastError=true)] public static extern IntPtr GetProcAddress(IntPtr hModule, string procName); [DllImport("kernel32.dll", SetLastError=true)] public static extern bool FreeLibrary(IntPtr hModule); [DllImport("kernel32.dll", SetLastError=true, CharSet=CharSet.Unicode)] public static extern bool SetDllDirectoryW(string lpPathName); [UnmanagedFunctionPointer(CallingConvention.Cdecl)] public delegate IntPtr StrFn(); }'
+          [NameCheck]::SetDllDirectoryW($obsBin) | Out-Null
+          $dll = (Resolve-Path "build/Release/obs-ram-react.dll").Path
+          $h = [NameCheck]::LoadLibraryExW($dll, [IntPtr]::Zero, 0)
+          if ($h -eq [IntPtr]::Zero) { throw ("LoadLibrary failed: " + [Runtime.InteropServices.Marshal]::GetLastWin32Error()) }
+          $pName = [NameCheck]::GetProcAddress($h, "obs_module_name")
+          $fn = [Runtime.InteropServices.Marshal]::GetDelegateForFunctionPointer($pName, [NameCheck+StrFn])
+          $name = [Runtime.InteropServices.Marshal]::PtrToStringAnsi($fn.Invoke())
+          [NameCheck]::FreeLibrary($h) | Out-Null
+          Write-Host "obs_module_name(): $name"
+          if ($name -ne "React Video Loader") { throw "Unexpected obs_module_name: $name" }
+
+      - name: Package Windows Installer (.exe) & Portable (.zip)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.ver.outputs.label }}"
+          New-Item -ItemType Directory -Force -Path "stage/windows/data/locale", "stage/windows/data/tools", "dist" | Out-Null
+          Copy-Item "build/Release/obs-ram-react.dll" "stage/windows/obs-ram-react.dll"
+          Copy-Item "data/locale/en-US.ini" "stage/windows/data/locale/en-US.ini"
+          Copy-Item ".deps/tools/yt-dlp.exe" "stage/windows/data/tools/yt-dlp.exe"
+          Copy-Item ".deps/tools/deno.exe" "stage/windows/data/tools/deno.exe"
+
+          # Build one-click Inno Setup installer (.exe)
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { $iscc = "iscc" }
+          & $iscc "/DMyAppVersion=$ver" "installer\windows\react-video-loader.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          # Build portable ZIP with double-click batch installer
+          New-Item -ItemType Directory -Force -Path "stage/portable/obs-ram-react" | Out-Null
+          Copy-Item -Recurse "stage/windows/*" "stage/portable/obs-ram-react/"
+          Copy-Item "installer/windows/Install-Windows.bat" "stage/portable/Install-Windows.bat"
+          Compress-Archive -Path "stage/portable/*" -DestinationPath "dist/ReactVideoLoader-$ver-Windows-Portable.zip" -Force
+          Get-ChildItem dist
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: dist/*
+
+  build-macos:
+    name: macOS (Universal arm64 + x86_64)
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release version label
+        id: ver
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "label=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            echo "label=v0.1.0-alpha" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install build tools
+        run: brew install ninja
+
+      - name: Fetch OBS headers, universal obs-deps, Qt6, yt-dlp, and universal deno
+        run: |
+          set -euo pipefail
+          mkdir -p .deps/downloads .deps/obs-deps .deps/qt6 .deps/obs-gen .deps/tools
+
+          git clone --depth 1 --branch "$OBS_VERSION" --filter=blob:none --sparse \
+            https://github.com/obsproject/obs-studio.git .deps/obs-studio
+          git -C .deps/obs-studio sparse-checkout set libobs frontend/api
+
+          cat > .deps/obs-gen/obsconfig.h <<'EOF'
+          #pragma once
+          #ifndef ON
+          #define ON 1
+          #endif
+          #ifndef OFF
+          #define OFF 0
+          #endif
+          #define OBS_VERSION "33.0.3"
+          #define OBS_VERSION_CANONICAL "33.0.3"
+          #define OBS_DATA_PATH "../Resources"
+          #define OBS_INSTALL_PREFIX ""
+          #define OBS_PLUGIN_PATH "../PlugIns"
+          #define OBS_PLUGIN_DESTINATION ""
+          #define OBS_RELATIVE_PREFIX "../"
+          #define OBS_RELEASE_CANDIDATE 0
+          #define OBS_BETA 0
+          #define OBS_UNIX_STRUCTURE 0
+          #define BUILD_CAPTIONS 0
+          #define HAVE_DBUS 0
+          #define HAVE_PULSEAUDIO 0
+          #define USE_XDG 0
+          #define ENABLE_HEVC 1
+          EOF
+
+          curl -fSL --retry 3 -o .deps/downloads/macos-deps.tar.xz \
+            "https://github.com/obsproject/obs-deps/releases/download/$OBS_DEPS_TAG/macos-deps-$OBS_DEPS_TAG-universal.tar.xz"
+          tar -xf .deps/downloads/macos-deps.tar.xz -C .deps/obs-deps
+
+          curl -fSL --retry 3 -o .deps/downloads/macos-qt6.tar.xz \
+            "https://github.com/obsproject/obs-deps/releases/download/$OBS_DEPS_TAG/macos-deps-qt6-$OBS_DEPS_TAG-universal.tar.xz"
+          tar -xf .deps/downloads/macos-qt6.tar.xz -C .deps/qt6
+
+          # yt-dlp_macos is already a universal arm64 + x86_64 binary
+          curl -fSL --retry 3 -o .deps/tools/yt-dlp \
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_macos"
+          chmod +x .deps/tools/yt-dlp
+
+          # Build universal deno (arm64 + x86_64) via lipo
+          mkdir -p .deps/downloads/deno-arm64 .deps/downloads/deno-x64
+          curl -fSL --retry 3 -o .deps/downloads/deno-arm64.zip \
+            "https://github.com/denoland/deno/releases/latest/download/deno-aarch64-apple-darwin.zip"
+          curl -fSL --retry 3 -o .deps/downloads/deno-x64.zip \
+            "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-apple-darwin.zip"
+          unzip -q .deps/downloads/deno-arm64.zip -d .deps/downloads/deno-arm64
+          unzip -q .deps/downloads/deno-x64.zip -d .deps/downloads/deno-x64
+          lipo -create .deps/downloads/deno-arm64/deno .deps/downloads/deno-x64/deno -output .deps/tools/deno
+          chmod +x .deps/tools/deno
+
+      - name: Configure & Build Universal .plugin
+        run: |
+          set -euo pipefail
+          cmake -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET="13.0" \
+            -DBUILD_PIPELINE_TESTS=OFF
+          cmake --build build --parallel
+
+      - name: Package macOS Universal Installer (.pkg)
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.label }}"
+          mkdir -p stage/macos dist
+          cp -R build/obs-ram-react.plugin stage/macos/obs-ram-react.plugin
+          mkdir -p stage/macos/obs-ram-react.plugin/Contents/Resources/tools
+          cp .deps/tools/yt-dlp stage/macos/obs-ram-react.plugin/Contents/Resources/tools/yt-dlp
+          cp .deps/tools/deno stage/macos/obs-ram-react.plugin/Contents/Resources/tools/deno
+          chmod +x stage/macos/obs-ram-react.plugin/Contents/Resources/tools/*
+
+          echo "=== lipo -info ==="
+          lipo -info stage/macos/obs-ram-react.plugin/Contents/MacOS/obs-ram-react
+          echo "=== otool -L ==="
+          otool -L stage/macos/obs-ram-react.plugin/Contents/MacOS/obs-ram-react
+
+          codesign --force --deep --sign - stage/macos/obs-ram-react.plugin
+
+          pkgbuild \
+            --component stage/macos/obs-ram-react.plugin \
+            --install-location "/Library/Application Support/obs-studio/plugins" \
+            --identifier "com.lorddavidvt.obs-ram-react" \
+            --version "0.1.0" \
+            "dist/ReactVideoLoader-${VER}-macOS-Universal-Installer.pkg"
+          ls -lh dist
+
+      - name: Upload macOS artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-packages
+          path: dist/*
+
+  build-linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Determine release version label
+        id: ver
+        run: |
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            echo "label=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+          else
+            echo "label=v0.1.0-alpha" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install OBS Studio & build dependencies
+        run: |
+          set -euo pipefail
+          sudo add-apt-repository -y ppa:obsproject/obs-studio
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential cmake ninja-build pkg-config unzip curl \
+            obs-studio libobs-dev \
+            qt6-base-dev \
+            libavformat-dev libavcodec-dev libavutil-dev \
+            libavfilter-dev libswscale-dev libswresample-dev \
+            libjansson-dev
+
+      - name: Fetch yt-dlp & deno (Linux x86_64)
+        run: |
+          set -euo pipefail
+          mkdir -p .deps/tools .deps/downloads
+          curl -fSL --retry 3 -o .deps/tools/yt-dlp \
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux"
+          chmod +x .deps/tools/yt-dlp
+          curl -fSL --retry 3 -o .deps/downloads/deno-linux.zip \
+            "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
+          unzip -q .deps/downloads/deno-linux.zip -d .deps/tools
+          chmod +x .deps/tools/deno
+
+      - name: Configure, Build & Run Unit Tests
+        run: |
+          set -euo pipefail
+          cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build --parallel
+          ./build/test-pipeline --check-cookie-helper
+
+      - name: Package Linux .deb & Universal .tar.gz
+        run: |
+          set -euo pipefail
+          VER="${{ steps.ver.outputs.label }}"
+          mkdir -p dist
+
+          # 1. Debian / Ubuntu .deb package
+          DEB_ROOT="stage/deb"
+          mkdir -p "${DEB_ROOT}/DEBIAN" \
+                   "${DEB_ROOT}/usr/lib/x86_64-linux-gnu/obs-plugins" \
+                   "${DEB_ROOT}/usr/share/obs/obs-plugins/obs-ram-react/locale" \
+                   "${DEB_ROOT}/usr/share/obs/obs-plugins/obs-ram-react/tools"
+          cp build/obs-ram-react.so "${DEB_ROOT}/usr/lib/x86_64-linux-gnu/obs-plugins/obs-ram-react.so"
+          cp data/locale/en-US.ini "${DEB_ROOT}/usr/share/obs/obs-plugins/obs-ram-react/locale/en-US.ini"
+          cp .deps/tools/yt-dlp "${DEB_ROOT}/usr/share/obs/obs-plugins/obs-ram-react/tools/yt-dlp"
+          cp .deps/tools/deno "${DEB_ROOT}/usr/share/obs/obs-plugins/obs-ram-react/tools/deno"
+          chmod 755 "${DEB_ROOT}/usr/share/obs/obs-plugins/obs-ram-react/tools/"*
+
+          cat > "${DEB_ROOT}/DEBIAN/control" <<'EOF'
+          Package: react-video-loader
+          Version: 0.1.0
+          Section: video
+          Priority: optional
+          Architecture: amd64
+          Depends: obs-studio
+          Maintainer: LordDavidVT
+          Description: React Video Loader plugin for OBS Studio (Alpha v0.1)
+           Download and play YouTube and web videos directly from RAM or temporary storage in OBS Studio.
+          EOF
+          dpkg-deb --build "${DEB_ROOT}" "dist/ReactVideoLoader-${VER}-Linux-x86_64.deb"
+
+          # 2. Universal Linux tar.gz (supports native OBS + Flatpak OBS via install.sh)
+          TAR_ROOT="stage/linux-tar/ReactVideoLoader-${VER}-Linux"
+          mkdir -p "${TAR_ROOT}/obs-ram-react/bin/64bit" \
+                   "${TAR_ROOT}/obs-ram-react/data/locale" \
+                   "${TAR_ROOT}/obs-ram-react/data/tools"
+          cp build/obs-ram-react.so "${TAR_ROOT}/obs-ram-react/bin/64bit/obs-ram-react.so"
+          cp data/locale/en-US.ini "${TAR_ROOT}/obs-ram-react/data/locale/en-US.ini"
+          cp .deps/tools/yt-dlp "${TAR_ROOT}/obs-ram-react/data/tools/yt-dlp"
+          cp .deps/tools/deno "${TAR_ROOT}/obs-ram-react/data/tools/deno"
+          cp installer/linux/install.sh "${TAR_ROOT}/install.sh"
+          cp installer/linux/uninstall.sh "${TAR_ROOT}/uninstall.sh"
+          chmod 755 "${TAR_ROOT}/install.sh" "${TAR_ROOT}/uninstall.sh" \
+                    "${TAR_ROOT}/obs-ram-react/data/tools/"*
+          tar -czf "dist/ReactVideoLoader-${VER}-Linux-x86_64.tar.gz" -C stage/linux-tar "ReactVideoLoader-${VER}-Linux"
+          ls -lh dist
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-packages
+          path: dist/*
+
+  release:
+    name: Publish GitHub Alpha Release
+    needs: [build-windows, build-macos, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-files
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Pre-release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "React Video Loader ${{ github.ref_name }} (Alpha)"
+          prerelease: true
+          files: release-files/*
+          body: |
+            > **Alpha Build (`v0.1`)** — Early preview release. Things may break or change.
+
+            ### Quick Install (Pick your OS!)
+            - **Windows**: Download `ReactVideoLoader-*-Windows-Installer.exe`, double-click it, and restart OBS Studio.
+            - **macOS (Apple Silicon & Intel)**: Download `ReactVideoLoader-*-macOS-Universal-Installer.pkg`, double-click it, and restart OBS Studio.
+            - **Linux (Ubuntu / Debian / Mint / Pop!_OS)**: Download `ReactVideoLoader-*-Linux-x86_64.deb` and install it (`sudo apt install ./ReactVideoLoader-*.deb`), then restart OBS Studio.
+            - **Linux (Arch / Fedora / Flatpak / Other)**: Download `ReactVideoLoader-*-Linux-x86_64.tar.gz`, extract it, run `./install.sh`, and restart OBS Studio.
+
+            See the main [README](../../blob/main/README.md) for how to use it.

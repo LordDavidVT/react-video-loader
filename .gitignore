@@ -1,0 +1,12 @@
+.deps/
+build/
+build_*/
+out/
+dist/
+stage/
+*.user
+*.suo
+*.pdb
+*.ilk
+.vs/
+CMakeUserPresets.json
