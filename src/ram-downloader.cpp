@@ -757,8 +757,11 @@ ProcessResult run_process_to_sink(
 		::close(stdin_pipe[0]); ::close(stdin_pipe[1]);
 		::close(stdout_pipe[0]); ::close(stdout_pipe[1]);
 		::close(stderr_pipe[0]); ::close(stderr_pipe[1]);
-		if (!work_dir_str.empty())
-			(void)::chdir(work_dir_str.c_str());
+		if (!work_dir_str.empty()) {
+			if (::chdir(work_dir_str.c_str()) != 0) {
+				// Best-effort isolated working directory
+			}
+		}
 		::execve(exe_path_utf8.c_str(), argv_ptrs.data(), envp_ptrs.data());
 		::_exit(127);
 	}

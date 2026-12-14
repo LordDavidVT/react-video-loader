@@ -1350,7 +1350,7 @@ void RamPlayer::decode_loop_precomputed(std::shared_ptr<const PrecomputedMedia> 
 			return;
 		uint64_t now = now_ns();
 		if (!audio_cursor_valid) {
-			audio_cursor_ns = std::max(raw_wall_ts, now + 15000000ULL);
+			audio_cursor_ns = std::max<uint64_t>(raw_wall_ts, now + 15000000ULL);
 			audio_cursor_valid = true;
 		} else if (audio_cursor_ns + 250000000ULL < now) {
 			// Catastrophic stall guard (>250ms only)
@@ -1945,7 +1945,7 @@ void RamPlayer::decode_loop_stream(std::shared_ptr<const RamMediaBuffer> buffer,
 		uint64_t now = now_ns();
 
 		if (!audio_cursor_valid) {
-			audio_cursor_ns = std::max(raw_wall_ts, now + 20000000ULL);
+			audio_cursor_ns = std::max<uint64_t>(raw_wall_ts, now + 20000000ULL);
 			audio_cursor_valid = true;
 		} else {
 			if (allow_drift_snap && raw_wall_ts > audio_cursor_ns + kMaxForwardDriftNs)
